@@ -10,6 +10,7 @@ Current release: **v1.2** (C3 16×16 / wide 8×32, with serve dots also back-por
 |---|---|---|---|
 | **v1.2** | 16×16 scoreboard | ESP32-C3 | `board/ScoreBoard_16x16_C3/` |
 | **v1.2** | Wide 8×32 scoreboard | ESP32-C3 | `board/ScoreBoard_Wide_8x32/` |
+| **v1.2 rules** | 24×48 iPixel panel | ESP32-C6 | `board/ScoreBoard_24x48/` |
 | **v1.1** | Scoreboard (serve dots) | ESP32-C6 | `board/ScoreBoard_V1_1-Board/` |
 | **v1.1** | Remote (one per team) | ESP32-C6 | `remote/Scoreboard_V1_1-Remote/` |
 | v2.0 (interim) | Scoreboard | ESP32-C6 | `board/ScoreBoard_V2_Final-Board/` |
@@ -84,6 +85,30 @@ It also deep-sleeps after **40 minutes** with no scoring, undo, reset, deathmatc
 arduino-cli compile --upload -p /dev/cu.usbmodem101 \
   --fqbn "esp32:esp32:esp32c3:CDCOnBoot=cdc,UploadSpeed=921600" \
   board/ScoreBoard_Wide_8x32
+```
+
+## 24×48 iPixel panel (ESP32-C6)
+
+Same scoring rules and serve dots as the wide 8×32 board. The picture is sent to the `24*48J-ABA9` panel over BLE. There is no ESP-NOW and no FastLED matrix on this board.
+
+The phone app has to be disconnected before the hub starts, or the panel will not advertise.
+
+**Buttons** are iBeacons, not the ESP-NOW remotes. The first two beacons that advertise are stored in flash as team 1 (blue, left) and team 2 (red, right). They stay paired after a reboot. A press is a burst of adverts, or a change of the iBeacon minor. Pairing does not add a point. The next press does.
+
+Hold **GPIO 9** (the BOOT button) for 5 seconds, or send `x` on serial, to forget the remotes.
+
+| Press | Action |
+|---|---|
+| Short (&lt; 1 s) | Cycle score colours |
+| 1–5 s | Toggle deathmatch |
+| 5 s+ | Clear paired iBeacons |
+
+Serial on USB CDC: `1` / `2` score, `u` undo, `r` reset, `d` deathmatch, `c` colour, `x` clear pairs, `p` print pairs.
+
+```bash
+arduino-cli compile --upload -p /dev/cu.usbmodem2101 \
+  --fqbn "esp32:esp32:esp32c6:CDCOnBoot=cdc" \
+  board/ScoreBoard_24x48
 ```
 
 ## Scoreboard controls (v1.1)

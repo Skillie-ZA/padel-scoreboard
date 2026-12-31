@@ -142,7 +142,19 @@ bool remoteSleep[2] = {false,false};
 int boardBatteryPercent = 0;
 unsigned long lastBoardBatteryRead = 0;
 
+#define CMD_SET_SIDE_COLOR 110
+
 struct Message { uint8_t cmd, team, data; };
+
+bool sidesSwapped = false;   // false: Left=Team1(Blue), Right=Team2(Red); true: swapped
+uint8_t remoteMac[2][6] = {{0}, {0}};
+bool remoteMacKnown[2] = {false, false};
+static const uint8_t broadcastAddress[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+
+int leftTeam() { return sidesSwapped ? 1 : 0; }
+int rightTeam() { return sidesSwapped ? 0 : 1; }
+int sideForTeam(int team) { return sidesSwapped ? (1 - team) : team; }
+int teamForRemoteSide(int remoteIdx) { return sidesSwapped ? (1 - remoteIdx) : remoteIdx; }
 
 #define HISTORY_LEN 16
 struct GameState {
@@ -160,6 +172,7 @@ struct GameState {
   int serveTeam;
   int servePlayer[2];
   bool serveChosen;
+  bool sidesSwapped;
 };
 GameState history[HISTORY_LEN];
 int historyCount = 0;
@@ -172,26 +185,73 @@ void drawMainScreen();
 void drawMatchOverScreen();
 void handleGameWon(int team);
 void resetAll();
+void ensureRemotePeer(int remoteIdx, const uint8_t *mac);
+void sendSideColorSync();
+void drawSwapAnimation(int oldLeft, int oldRight);
 
 // ================== FUNCTIONS ==================
 
+void ensureRemotePeer(int remoteIdx, const uint8_t *mac) {
+  if (remoteIdx < 0 || remoteIdx > 1 || !mac) return;
+  if (remoteMacKnown[remoteIdx] && memcmp(remoteMac[remoteIdx], mac, 6) == 0) return;
+  if (remoteMacKnown[remoteIdx]) {
+    esp_now_del_peer(remoteMac[remoteIdx]);
+  }
+  memcpy(remoteMac[remoteIdx], mac, 6);
+  remoteMacKnown[remoteIdx] = true;
+  if (!esp_now_is_peer_exist(mac)) {
+    esp_now_peer_info_t peer = {};
+    memcpy(peer.peer_addr, mac, 6);
+    peer.channel = 0;
+    peer.encrypt = false;
+    esp_now_add_peer(&peer);
+  }
+}
+
+void sendSideColorSync() {
+  Message syncMsg = {CMD_SET_SIDE_COLOR, 0, (uint8_t)(sidesSwapped ? 1 : 0)};
+  esp_now_send(broadcastAddress, (uint8_t *)&syncMsg, sizeof(syncMsg));
+  for (int i = 0; i < 2; i++) {
+    if (remoteMacKnown[i]) {
+      esp_now_send(remoteMac[i], (uint8_t *)&syncMsg, sizeof(syncMsg));
+    }
+  }
+  Serial.printf("Side color sync sent: swapped=%d (Left=%s, Right=%s)\n",
+                sidesSwapped ? 1 : 0,
+                leftTeam() == 0 ? "BLUE" : "RED",
+                rightTeam() == 0 ? "BLUE" : "RED");
+}
+
 void onReceive(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
+  if (!data || len < (int)sizeof(Message)) return;
   Message msg; memcpy(&msg, data, sizeof(msg));
-  int t = msg.team-1; if(t<0||t>1) return;
-  Serial.printf("ESP-NOW cmd=%u team=%u data=%u\n", msg.cmd, msg.team, msg.data);
-  switch(msg.cmd){
+  int r = msg.team - 1; if (r < 0 || r > 1) return;
+  if (info && info->src_addr) ensureRemotePeer(r, info->src_addr);
+  int t = teamForRemoteSide(r);
+  Serial.printf("ESP-NOW cmd=%u side=%u (team=%d) data=%u\n", msg.cmd, msg.team, t + 1, msg.data);
+  switch (msg.cmd) {
     case 0:
       scorePoint(t);
       return;
-    case 1:
+    case 1: {
+      bool prevSwap = sidesSwapped;
       undoPoint(t);
+      if (sidesSwapped != prevSwap) sendSideColorSync();
       break;
+    }
     case 99:
       resetAll();
       if (deathMatchMode) { dmStartTime = millis(); dmSeconds = 0; }
       break;
-    case 100: batteryPercent[t]=msg.data; lastBatteryTime[t]=millis(); remoteSleep[t]=false; break;
-    case 101: remoteSleep[t]=true; break;
+    case 100:
+      batteryPercent[r] = msg.data;
+      lastBatteryTime[r] = millis();
+      remoteSleep[r] = false;
+      sendSideColorSync();
+      break;
+    case 101:
+      remoteSleep[r] = true;
+      break;
     case 102:
       deathMatchMode = !deathMatchMode;
       if (deathMatchMode) {
@@ -314,6 +374,8 @@ void resetAll() {
   servePlayer[0] = 0;
   servePlayer[1] = 0;
   serveChosen = false;
+  sidesSwapped = false;
+  sendSideColorSync();
 }
 
 void captureState(GameState *s) {
@@ -332,6 +394,7 @@ void captureState(GameState *s) {
   s->servePlayer[0] = servePlayer[0];
   s->servePlayer[1] = servePlayer[1];
   s->serveChosen = serveChosen;
+  s->sidesSwapped = sidesSwapped;
 }
 
 void restoreState(const GameState *s) {
@@ -350,6 +413,7 @@ void restoreState(const GameState *s) {
   servePlayer[0] = s->servePlayer[0];
   servePlayer[1] = s->servePlayer[1];
   serveChosen = s->serveChosen;
+  sidesSwapped = s->sidesSwapped;
 }
 
 void pushHistory() {
@@ -405,10 +469,10 @@ CRGB getFadedTeam2() {
 }
 
 void drawFadedBackground() {
-  CRGB f1 = getFadedTeam1();
-  CRGB f2 = getFadedTeam2();
-  for (int x = 0; x < 8; x++) for (int y = 0; y < 16; y++) leds[getLED(x,y)] = f1;
-  for (int x = 8; x < 16; x++) for (int y = 0; y < 16; y++) leds[getLED(x,y)] = f2;
+  CRGB fLeft  = (leftTeam() == 0)  ? getFadedTeam1() : getFadedTeam2();
+  CRGB fRight = (rightTeam() == 0) ? getFadedTeam1() : getFadedTeam2();
+  for (int x = 0; x < 8; x++)  for (int y = 0; y < 16; y++) leds[getLED(x,y)] = fLeft;
+  for (int x = 8; x < 16; x++) for (int y = 0; y < 16; y++) leds[getLED(x,y)] = fRight;
 }
 
 void drawHorizontalFadedBackground(bool topIsTeam1) {
@@ -483,7 +547,7 @@ void drawServeDots() {
   if (!serveChosen) return;
   int team, player;
   currentServer(&team, &player);
-  int x = (team == 0) ? 0 : MATRIX_WIDTH - 1;
+  int x = (sideForTeam(team) == 0) ? 0 : MATRIX_WIDTH - 1;
   int y = (player == 0) ? 0 : 8;
   leds[getLED(x, y)] = yellowColor;
   leds[getLED(x, y + 1)] = yellowColor;
@@ -525,11 +589,13 @@ void drawMainScreen() {
     drawSmallText(0, 10, buf1, deathTeam1Color);
     drawSmallText(9, 10, buf2, deathTeam2Color);
   } else {
+    int lt = leftTeam();
+    int rt = rightTeam();
     drawFadedBackground();
-    drawLargeDigit(1, 0, games[0][currentSet], getScoreColor(0));
-    drawLargeDigit(10, 0, games[1][currentSet], getScoreColor(1));
-    drawSmallText(0, 10, getPointStr(0), getScoreColor(0));
-    drawSmallText(9, 10, getPointStr(1), getScoreColor(1));
+    drawLargeDigit(1, 0, games[lt][currentSet], getScoreColor(lt));
+    drawLargeDigit(10, 0, games[rt][currentSet], getScoreColor(rt));
+    drawSmallText(0, 10, getPointStr(lt), getScoreColor(lt));
+    drawSmallText(9, 10, getPointStr(rt), getScoreColor(rt));
     drawServeDots();
   }
   drawAllBatteryBars();
@@ -585,16 +651,85 @@ void drawMatchOverScreen() {
   }
 }
 
-void drawSwapAnimation() {
-  for (int i = 0; i < 3; i++) {
-    for (int hue = 0; hue < 256; hue += 4) {
-      fill_rainbow(leds, NUM_LEDS, hue, 8);
-      FastLED.show();
-      delay(20);
+void addPixelClipped(int x, int y, CRGB color) {
+  if (x < 0 || x >= MATRIX_WIDTH || y < 0 || y >= MATRIX_HEIGHT - 1) return;
+  leds[getLED(x, y)] += color;
+}
+
+void drawLargeDigitAdditiveClipped(int x, int y, int digit, CRGB color) {
+  if (digit < 0 || digit > 9) return;
+  for (int row = 0; row < 9; row++) {
+    uint8_t bits = largeDigits[digit][row];
+    if (REVERSE_FONT_BITS) bits = reverseBits(bits, 5);
+    for (int col = 0; col < 5; col++) {
+      if (bits & (1 << col)) addPixelClipped(x + col, y + row, color);
     }
   }
-  fill_solid(leds, NUM_LEDS, blackColor);
-  FastLED.show();
+}
+
+void drawSmallCharAdditiveClipped(int x, int y, char ch, CRGB color) {
+  const uint8_t* font;
+  if (ch >= '0' && ch <= '9') font = smallFont[ch - '0'];
+  else if (ch == 'A') font = smallA;
+  else if (ch == 'D') font = smallD;
+  else if (ch == 'S') font = smallS;
+  else if (ch == 'P') font = smallP;
+  else if (ch == '-') font = smallDash;
+  else return;
+  for (int row = 0; row < 5; row++) {
+    uint8_t bits = font[row];
+    if (REVERSE_FONT_BITS) bits = reverseBits(bits, 3);
+    for (int col = 0; col < 3; col++) {
+      if (bits & (1 << col)) addPixelClipped(x + col, y + row, color);
+    }
+  }
+}
+
+void drawSmallTextAdditiveClipped(int x, int y, const char* text, CRGB color) {
+  int len = strlen(text);
+  for (int i = 0; i < len; i++) drawSmallCharAdditiveClipped(x + i * 4, y, text[i], color);
+}
+
+// Smoothly slide both teams' scores from their old sides to their new swapped sides
+void drawSwapAnimation(int oldLeft, int oldRight) {
+  char leftPts[4];
+  char rightPts[4];
+  strncpy(leftPts, getPointStr(oldLeft), sizeof(leftPts) - 1);
+  leftPts[sizeof(leftPts) - 1] = '\0';
+  strncpy(rightPts, getPointStr(oldRight), sizeof(rightPts) - 1);
+  rightPts[sizeof(rightPts) - 1] = '\0';
+
+  int leftGames = games[oldLeft][currentSet];
+  int rightGames = games[oldRight][currentSet];
+  CRGB leftCol = getScoreColor(oldLeft);
+  CRGB rightCol = getScoreColor(oldRight);
+  CRGB fOldLeft = (oldLeft == 0) ? getFadedTeam1() : getFadedTeam2();
+  CRGB fOldRight = (oldRight == 0) ? getFadedTeam1() : getFadedTeam2();
+
+  // Left digits are at x=1 (large) / x=0 (small); Right at x=10 / x=9 -> exact 9 px travel
+  for (int step = 0; step <= 9; step++) {
+    // Transition background smoothly from old side layout to new side layout
+    uint8_t blendAmt = (uint8_t)((step * 255) / 9);
+    CRGB bgLeft = blend(fOldLeft, fOldRight, blendAmt);
+    CRGB bgRight = blend(fOldRight, fOldLeft, blendAmt);
+    for (int y = 0; y < MATRIX_HEIGHT - 1; y++) {
+      for (int x = 0; x < 8; x++)  leds[getLED(x, y)] = bgLeft;
+      for (int x = 8; x < 16; x++) leds[getLED(x, y)] = bgRight;
+    }
+
+    drawLargeDigitAdditiveClipped(1 + step, 0, leftGames, leftCol);
+    drawSmallTextAdditiveClipped(0 + step, 10, leftPts, leftCol);
+
+    drawLargeDigitAdditiveClipped(10 - step, 0, rightGames, rightCol);
+    drawSmallTextAdditiveClipped(9 - step, 10, rightPts, rightCol);
+
+    drawAllBatteryBars();
+    FastLED.show();
+
+    if (step == 0) delay(400);
+    else if (step == 9) delay(350);
+    else delay(110);
+  }
 }
 
 void handleGameWon(int team) {
@@ -622,6 +757,12 @@ void handleGameWon(int team) {
     }
   }
   advanceServe();
+  int oldLeft = leftTeam();
+  int oldRight = rightTeam();
+  if (needSwap && !matchOver) {
+    sidesSwapped = !sidesSwapped;
+    sendSideColorSync();
+  }
   if (blackout) return;
   if (matchOver) {
     drawMatchOverScreen();
@@ -630,7 +771,7 @@ void handleGameWon(int team) {
     drawSecondaryScreen();
     FastLED.show();
     delay(5000);
-    if (needSwap) drawSwapAnimation();
+    if (needSwap) drawSwapAnimation(oldLeft, oldRight);
     drawMainScreen();
     FastLED.show();
   }
@@ -676,10 +817,21 @@ void scorePoint(int team) {
     }
   }
   if (!blackout) flashTeamColor(team);
-  if (wonGame) handleGameWon(team);
-  else if (!blackout) {
-    drawMainScreen();
-    FastLED.show();
+  if (wonGame) {
+    handleGameWon(team);
+  } else {
+    bool tbSwap = (!deathMatchMode && inTiebreak && ((points[0] + points[1]) % 6 == 0));
+    int oldLeft = leftTeam();
+    int oldRight = rightTeam();
+    if (tbSwap) {
+      sidesSwapped = !sidesSwapped;
+      sendSideColorSync();
+    }
+    if (!blackout) {
+      if (tbSwap) drawSwapAnimation(oldLeft, oldRight);
+      drawMainScreen();
+      FastLED.show();
+    }
   }
 }
 
@@ -887,6 +1039,13 @@ void setup() {
 
   esp_now_init();
   esp_now_register_recv_cb(onReceive);
+  {
+    esp_now_peer_info_t bcast = {};
+    memcpy(bcast.peer_addr, broadcastAddress, 6);
+    bcast.channel = 0;
+    bcast.encrypt = false;
+    esp_now_add_peer(&bcast);
+  }
   resetAll();
   drawMainScreen();
   FastLED.show();

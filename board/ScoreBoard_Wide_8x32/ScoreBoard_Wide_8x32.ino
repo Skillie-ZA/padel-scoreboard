@@ -3,10 +3,13 @@
 // Same v1.1 remote protocol. This chip's own MAC is printed on Serial.
 // Remotes already hardcoded for this board keep working. Do not retarget them.
 //
-// GPIO 6 = WS2812 data | GPIO 5 = mode button and deep-sleep wake
+// WS2812 data = LED_PIN (default GPIO 6; override with -DLED_PIN=N for variants)
+// GPIO 5 = mode button and deep-sleep wake
 // Button: <1s cycle colours | 1-3s deathmatch | 3s+ deep sleep
 // Deep sleep also after 40 minutes with no play. Battery pings do not keep it awake.
 // GPIO 5 is an RTC pin, so a press to GND wakes the chip. The match resets on wake.
+// Serial is USB CDC (CDCOnBoot=cdc). If LED_PIN is 20/21 (UART0), UART0 is left unused
+// so those pins are free for the matrix.
 //
 // Matrix: 8 high x 32 wide, 256 LEDs. Column serpentine, top-left is LED 0.
 // First 8 LEDs are the full left column, top to bottom. Odd columns run
@@ -32,7 +35,9 @@
 #include <soc/soc.h>
 #include <soc/rtc_cntl_reg.h>
 
-#define LED_PIN 6
+#ifndef LED_PIN
+#define LED_PIN 6   // default wide wiring; GPIO20 boards build with -DLED_PIN=20
+#endif
 #define BUTTON_PIN 5
 #define NUM_LEDS 256
 #define MATRIX_WIDTH 32
@@ -868,6 +873,7 @@ static void enableBrownout() {
 void printNetworkAddress() {
   Serial.println();
   Serial.println("=== Padel Scoreboard Wide 8x32 ===");
+  Serial.printf("LED_PIN=%d  BUTTON_PIN=%d\n", LED_PIN, BUTTON_PIN);
   uint8_t mac[6];
   WiFi.macAddress(mac);
   Serial.printf("MAC: %02X:%02X:%02X:%02X:%02X:%02X\n",
@@ -975,6 +981,10 @@ void setup() {
   // Clear a latched panel before anything else. Only the letter pixels
   // light during the scroll, so the rail is not asked to drive a full panel.
   WRITE_PERI_REG(RTC_CNTL_BROWN_OUT_REG, 0);
+#if (LED_PIN == 20) || (LED_PIN == 21)
+  // GPIO20=U0RXD / GPIO21=U0TXD. Keep logs on USB CDC (Serial); do not claim UART0.
+  Serial0.end();
+#endif
   FastLED.addLeds<WS2812B, LED_PIN, GRB>(leds, NUM_LEDS);
   FastLED.setBrightness(BRIGHTNESS);
   fill_solid(leds, NUM_LEDS, CRGB::Black);

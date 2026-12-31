@@ -2,9 +2,32 @@
 // Padel Scoreboard 24x48 v1.2 rules on the iPixel panel - ESP32-C6
 //
 // The rules, serve dots, colour cycle, deathmatch clock, and PADEL PIXEL
-// boot match the wide 8x32 board. This build does not use ESP-NOW.
-// Score buttons are iBeacons. The first two that show up are stored in
-// flash (NVS) as team 1 and team 2 and kept across reboots.
+// boot match the wide 8x32 board.
+//
+// INPUT (since 2026-12-12): two green Holy-IOT BLE buttons over GATT (NimBLE-Arduino 2.5.0).
+//   3 BLE client links at once: the iPixel panel + Button 1 (team 1) + Button 2 (team 2).
+//   Each button: Nordic UART 6e400001.., notify 6e400003.., f315f30101 press, f315f30100 release.
+//   Single = score that team (or skip the change-sides scroll), double (<350 ms) = undo,
+//   hold >= 750 ms = deathmatch on/off.
+//   No buttons in NVS: panel shows "BUTTON 1" (blue), press it, then "BUTTON 2" (red),
+//   press the other one, then the logo plays. Serial 'x' (or BOOT 5 s+) clears and re-pairs.
+//   ESP-NOW was removed. Build with --library .../NimBLE-Arduino-2.5.0.
+//
+// OLD INPUT notes (ESP-NOW code removed, iBeacon code left disabled):
+//   USE_LEGACY_ESPNOW 1  old-school v1.1 remotes (remote/Scoreboard_V1_1-Remote).
+//     Each remote has this board's Wi-Fi STA MAC hard-coded and sends
+//     {cmd, team, data} over ESP-NOW (channel 0 = current, default 1, no encryption).
+//     cmd 0 score | 1 undo | 99 reset | 100 battery | 101 sleep | 102 deathmatch.
+//     team 1 = blue (left), team 2 = red. Remote battery / sleep go to Serial only.
+//   USE_IBEACON_BUTTONS 1  the BLE iBeacon scheme described next. Currently OFF
+//     (the BLE scan is not started at all, only the panel connection is used).
+// Score buttons are generic iBeacon buttons (company 0x004C, type 02 15).
+// The first press pairs and does not score. Team 1 is the first button,
+// team 2 the second. Later presses score. Adverts from one press that
+// arrive within 0.8 seconds count as that same press. Pairs stay in flash.
+//
+// Build: needs PartitionScheme=huge_app (image is ~1.5 MB, default app slot is 1.25 MB):
+//   esp32:esp32:esp32c6:CDCOnBoot=cdc,PartitionScheme=huge_app
 //
 // Panel: 48 wide x 24 tall, public address c5:f5:fa:e7:ab:a9.
 // The phone app has to be disconnected or the panel will not advertise.
@@ -23,9 +46,16 @@
 //   c colour, x clear pairs, p print pairs.
 // ===============================================
 
-#include <BLEDevice.h>
+#define USE_IBEACON_BUTTONS 0   // old BLE iBeacon scheme, must stay 0 (scan code is now Holy-IOT)
+#define BTN_DOUBLE_MS 350       // Holy-IOT: second press within this of a release = double (undo)
+#define BTN_HOLD_MS 750         // Holy-IOT: hold this long = deathmatch toggle
+#define SIDES_SKIP_EVERY 4      // change-sides scroll: drop every 4th frame = 33% faster (0 = original speed)
+#define BOOT_DEMO 0             // 1 = play the demo at boot. Serial 'g' still starts it.
+
+#include <NimBLEDevice.h>
 #include <Preferences.h>
 #include "frames.h"
+#include "fonts_aa.h"
 
 static const char *PANEL_ADDRESS = "c5:f5:fa:e7:ab:a9";
 static const char *WRITE_UUID = "0000fa02-0000-1000-8000-00805f9b34fb";
@@ -34,14 +64,25 @@ static const char *SERVICE_UUID = "000000fa-0000-1000-8000-00805f9b34fb";
 
 #define PANEL_W 48
 #define PANEL_H 24
+// BOOT button: GPIO 9 on the Beetle ESP32-C6, GPIO 0 on the Seeed XIAO ESP32S3.
+#if CONFIG_IDF_TARGET_ESP32S3
+#define BOOT_PIN 0
+#else
 #define BOOT_PIN 9
+#endif
+// Max BLE TX power differs per chip: +20 dBm on the C6, +9 dBm on the S3.
+#if CONFIG_IDF_TARGET_ESP32C6
+#define BLE_TX_DBM 20
+#else
+#define BLE_TX_DBM 9
+#endif
 #define HISTORY_LEN 16
 #define PRESS_GAP_MS 500
-#define BURST_GAP_MS 3000
+#define BURST_GAP_MS 800
 #define CLEAR_HOLD_MS 5000
 #define DEATHMATCH_HOLD_MS 1000
 #define DM_MAX_SECONDS 3600
-#define STORE_MAGIC 0x24344801u
+#define STORE_MAGIC 0x24344804u  // 04 = Holy-IOT button MACs
 
 #define COLOR_MODE_WHITE 1
 #define COLOR_MODE_TEAMS 2
@@ -120,6 +161,7 @@ struct StoredRemote {
   uint16_t minor;
   uint8_t team;
   uint8_t used;
+  char name[16];
 };
 
 struct Store {
@@ -134,12 +176,14 @@ struct Action {
   uint16_t minor;
   int8_t tx;
   int8_t rssi;
+  char name[16];
 };
 
 struct Seen {
   uint8_t mac[6];
   uint16_t minor;
   uint32_t lastMs;
+  uint32_t lastActMs;
   uint8_t used;
   uint8_t haveMinor;
 };
@@ -165,6 +209,7 @@ static int dmSeconds = 0;
 static GameState history[HISTORY_LEN];
 static int historyCount = 0;
 
+static bool demoOn = BOOT_DEMO;
 static View view = VIEW_MAIN;
 static bool screenDirty = true;
 static bool animateOver = false;
@@ -176,8 +221,8 @@ static uint8_t fb[PANEL_H * PANEL_W * 3];
 static Store store;
 static Preferences prefs;
 
-static BLEClient *client = nullptr;
-static BLERemoteCharacteristic *writeChar = nullptr;
+static NimBLEClient *client = nullptr;
+static NimBLERemoteCharacteristic *writeChar = nullptr;
 static uint16_t attPayload = 20;
 static volatile bool gotAck = false;
 static volatile uint8_t ackStatus = 0xff;
@@ -186,6 +231,96 @@ static Action actionQ[8];
 static volatile uint8_t qHead = 0;
 static volatile uint8_t qTail = 0;
 static Seen seen[32];
+
+// Holy-IOT button events, queued from the NimBLE host task.
+struct BtnEv {
+  uint8_t mac[6];
+  uint8_t press;
+  uint32_t t;
+};
+static BtnEv bq[32];
+static volatile uint8_t bqHead = 0;
+static volatile uint8_t bqTail = 0;
+struct Gesture {
+  bool down, holdFired, consumed, pendingSingle;
+  uint32_t pressAt, releaseAt;
+};
+static Gesture gest[2];
+static volatile uint8_t regPhase = 0;  // 0 done | 1 waiting for Button 1 | 2 waiting for Button 2
+static uint32_t swapEndMs = 0;         // presses before this were used to cut the change-sides scroll
+static volatile int8_t btnBatt[2] = {-1, -1};  // battery % from byte 1 of each button's 0x5242 advert
+static volatile bool battDirty = false;
+// Battery seen in 0x5242 adverts, cached by MAC (also before/during pairing).
+struct BattSeen { uint8_t mac[6]; int8_t batt; bool used; };
+static BattSeen battCache[8];
+static void cacheBatt(const uint8_t mac[6], int batt) {
+  if (batt < 0 || batt > 100) return;
+  int slot = -1;
+  for (int i = 0; i < 8; i++) {
+    if (battCache[i].used && memcmp(battCache[i].mac, mac, 6) == 0) { slot = i; break; }
+    if (!battCache[i].used && slot < 0) slot = i;
+  }
+  if (slot < 0) slot = 0;
+  memcpy(battCache[slot].mac, mac, 6);
+  battCache[slot].batt = (int8_t)batt;
+  battCache[slot].used = true;
+}
+static int cachedBatt(const uint8_t mac[6]) {
+  for (int i = 0; i < 8; i++) {
+    if (battCache[i].used && memcmp(battCache[i].mac, mac, 6) == 0) return battCache[i].batt;
+  }
+  return -1;
+}
+// Signal strength (RSSI, dBm), cached by MAC from adverts and refreshed from
+// the connection after every press. 0 = unknown.
+struct RssiSeen { uint8_t mac[6]; int8_t rssi; bool used; };
+static RssiSeen rssiCache[8];
+static int8_t btnRssi[2] = {0, 0};
+static void cacheRssi(const uint8_t mac[6], int rssi) {
+  if (rssi >= 0 || rssi < -127) return;
+  int slot = -1;
+  for (int i = 0; i < 8; i++) {
+    if (rssiCache[i].used && memcmp(rssiCache[i].mac, mac, 6) == 0) { slot = i; break; }
+    if (!rssiCache[i].used && slot < 0) slot = i;
+  }
+  if (slot < 0) slot = 0;
+  memcpy(rssiCache[slot].mac, mac, 6);
+  rssiCache[slot].rssi = (int8_t)rssi;
+  rssiCache[slot].used = true;
+}
+static int cachedRssi(const uint8_t mac[6]) {
+  for (int i = 0; i < 8; i++) {
+    if (rssiCache[i].used && memcmp(rssiCache[i].mac, mac, 6) == 0) return rssiCache[i].rssi;
+  }
+  return 0;
+}
+static void refreshTeamRssi() {
+  for (int t = 0; t < 2; t++) {
+    if (!store.remotes[t].used) continue;
+    int c = cachedRssi(store.remotes[t].mac);
+    if (c < 0) btnRssi[t] = (int8_t)c;
+  }
+}
+// -95 dBm = 1 LED ... -45 dBm = 10 LEDs (5 dB per LED), clamped 1..10. 0 if unknown.
+static int rssiLevel(int r) {
+  if (r >= 0) return 0;
+  int l = (r + 95) / 5 + 1;
+  if (r + 95 < 0 && (r + 95) % 5) l--;
+  if (l < 1) l = 1;
+  if (l > 10) l = 10;
+  return l;
+}
+
+static void refreshTeamBatt() {
+  for (int t = 0; t < 2; t++) {
+    if (!store.remotes[t].used) continue;
+    int c = cachedBatt(store.remotes[t].mac);
+    if (c >= 0 && btnBatt[t] != c) {
+      btnBatt[t] = (int8_t)c;
+      battDirty = true;
+    }
+  }
+}
 
 static bool linked() {
   return client != nullptr && client->isConnected() && writeChar != nullptr;
@@ -220,14 +355,6 @@ static void setPx(int x, int y, Rgb color) {
   p[0] = color.r;
   p[1] = color.g;
   p[2] = color.b;
-}
-
-static void fillAll(Rgb color) {
-  for (int i = 0; i < PANEL_W * PANEL_H; i++) {
-    fb[i * 3] = color.r;
-    fb[i * 3 + 1] = color.g;
-    fb[i * 3 + 2] = color.b;
-  }
 }
 
 static void fillRect(int x, int y, int w, int h, Rgb color) {
@@ -327,9 +454,10 @@ static Rgb setScoreColor(int team, int set) {
 
 static const char *pointStr(int team) {
   if (inTiebreak) {
-    static char buf[3];
-    sprintf(buf, "%02d", points[team]);
-    return buf;
+    static char buf[2][4];
+    int side = team & 1;
+    snprintf(buf[side], sizeof(buf[0]), "%02d", points[team]);
+    return buf[side];
   }
   if (points[team] < 3) {
     const char *strs[] = {"00", "15", "30"};
@@ -394,35 +522,17 @@ static void drawPairMarks() {
   if (!store.remotes[1].used) fillRect(25, 0, 2, 2, orangeColor);
 }
 
+static void drawBigPoints(int team, Rgb color);
+static void drawSetRow(int team);
+
+// Rally score (00/15/30/40/AD/SP) on top, three set scores along the bottom.
+// The outer 2 px stay clear so the serve dots are not covered.
 static void drawSideScore(int team, Rgb color) {
-  int origin = team * (PANEL_W / 2);
-  int game = games[team][currentSet];
-  if (game < 0) game = 0;
-  if (game > 9) game = 9;
-  drawGameDigit(origin + 7, 0, game, color, 2);
-  drawSmallText(origin + 5, 15, pointStr(team), color, 2);
+  drawBigPoints(team, color);
+  drawSetRow(team);
 }
 
-static void drawClock(int y) {
-  int m = dmSeconds / 60;
-  int s = dmSeconds % 60;
-  if (m > 99) m = 99;
-  const int digitW = 6;
-  const int gap = 2;
-  int x = 7;
-  if (m >= 10) drawSmallChar(x, y, '0' + (m / 10), greenColor, 2);
-  x += digitW + gap;
-  drawSmallChar(x, y, '0' + (m % 10), greenColor, 2);
-  x += digitW + gap;
-  setPx(x, y + 3, greenColor);
-  setPx(x + 1, y + 3, greenColor);
-  setPx(x, y + 7, greenColor);
-  setPx(x + 1, y + 7, greenColor);
-  x += 2 + gap;
-  drawSmallChar(x, y, '0' + (s / 10), greenColor, 2);
-  x += digitW + gap;
-  drawSmallChar(x, y, '0' + (s % 10), greenColor, 2);
-}
+static void drawDeathmatch();
 
 static void drawBorder(Rgb color) {
   for (int x = 0; x < PANEL_W; x++) {
@@ -448,51 +558,75 @@ static void drawMarch(int offset, Rgb win) {
   }
 }
 
-static void drawSetScores() {
-  for (int team = 0; team < 2; team++) {
-    int origin = team * (PANEL_W / 2) + 1;
-    for (int set = 0; set < 3; set++) {
-      int digit = games[team][set];
-      if (digit < 0) digit = 0;
-      if (digit > 9) digit = 9;
-      drawSmallChar(origin + set * 8, 7, '0' + digit, setScoreColor(team, set), 2);
+static bool btnLinked(int team);
+
+// Button battery: 10 contiguous pixels in the outer column, x 0 = Button 1
+// (team 1), x 47 = Button 2 (team 2), rows 7..16, filling from row 16 upward,
+// 10% each (1-10% = 1 ... 91-100% = 10).
+//   connected, battery known : lit = green, unlit = dim green
+//   connected, battery unknown: all 10 dim green
+//   registered but disconnected / out of reach: all 10 red
+//   not registered: nothing
+// Serve dots use rows 0-3 (top) and 20-23 (bottom) of the outer columns, and the
+// score/set/deathmatch digits stay inside x 2..45, so rows 7..16 on x 0/47 are free.
+static void drawBattery() {
+  for (int t = 0; t < 2; t++) {
+    if (!store.remotes[t].used) continue;
+    int x = (t == 0) ? 0 : PANEL_W - 1;
+    if (!btnLinked(t)) {
+      for (int i = 0; i < 10; i++) setPx(x, 16 - i, Rgb{255, 0, 0});
+      continue;
     }
+    int b = btnBatt[t];
+    int lit = (b < 0) ? 0 : (b <= 0 ? 0 : (b + 9) / 10);
+    if (lit > 10) lit = 10;
+    for (int i = 0; i < 10; i++) setPx(x, 16 - i, (i < lit) ? Rgb{0, 255, 0} : Rgb{0, 45, 0});
+  }
+}
+
+// Signal bar: 10 contiguous pixels next to the battery bar, x 1 = Button 1,
+// x 46 = Button 2, rows 7..16, filling from row 16 upward.
+//   connected: lit = bright cyan, unlit = dim cyan (all dim if unknown)
+//   registered but out of reach: all 10 red
+//   not registered: nothing
+static void drawSignal() {
+  for (int t = 0; t < 2; t++) {
+    if (!store.remotes[t].used) continue;
+    int x = (t == 0) ? 1 : PANEL_W - 2;
+    if (!btnLinked(t)) {
+      for (int i = 0; i < 10; i++) setPx(x, 16 - i, Rgb{255, 0, 0});
+      continue;
+    }
+    int lit = rssiLevel(btnRssi[t]);
+    for (int i = 0; i < 10; i++) setPx(x, 16 - i, (i < lit) ? Rgb{0, 255, 255} : Rgb{0, 40, 45});
   }
 }
 
 static void renderMain() {
   drawBackground();
   if (deathMatchMode) {
-    int p0 = points[0];
-    int p1 = points[1];
-    if (p0 < 0) p0 = 0;
-    if (p0 > 99) p0 = 99;
-    if (p1 < 0) p1 = 0;
-    if (p1 > 99) p1 = 99;
-    char left[3];
-    char right[3];
-    sprintf(left, "%02d", p0);
-    sprintf(right, "%02d", p1);
-    drawSmallText(5, 1, left, deathTeam1Color, 2);
-    drawSmallText(29, 1, right, deathTeam2Color, 2);
-    drawClock(13);
+    drawDeathmatch();
   } else {
     drawSideScore(0, scoreColor(0));
     drawSideScore(1, scoreColor(1));
     drawServeDots();
   }
   drawPairMarks();
+  drawBattery();
+  drawSignal();
 }
 
-static void renderSets(bool greenBorder) {
+static void renderSets() {
   drawBackground();
-  drawSetScores();
-  if (greenBorder) drawBorder(greenColor);
+  drawSideScore(0, scoreColor(0));
+  drawSideScore(1, scoreColor(1));
   drawServeDots();
   drawPairMarks();
+  drawBattery();
+  drawSignal();
 }
 
-static void onNotify(BLERemoteCharacteristic *, uint8_t *data, size_t length, bool) {
+static void onNotify(NimBLERemoteCharacteristic *, uint8_t *data, size_t length, bool) {
   if (length >= 5 && data[2] == 0x02 && data[3] == 0x00) {
     ackStatus = data[4];
     gotAck = true;
@@ -500,7 +634,7 @@ static void onNotify(BLERemoteCharacteristic *, uint8_t *data, size_t length, bo
 }
 
 static void pauseScan() {
-  BLEScan *scan = BLEDevice::getScan();
+  NimBLEScan *scan = NimBLEDevice::getScan();
   if (scan->isScanning()) scan->stop();
 }
 
@@ -551,7 +685,8 @@ static bool sendPngBytes(const uint8_t *png, size_t pngLen) {
   packet[15] = 0x0d;
   memcpy(packet + 16, png, pngLen);
 
-  pauseScan();
+  // Leave the scan running. These buttons send one advert per click, and
+  // stopping the scan for the picture drops that click.
   uint32_t started = millis();
   bool ok = false;
   for (int pass = 0; pass < 2 && !ok; pass++) {
@@ -570,7 +705,6 @@ static bool sendPngBytes(const uint8_t *png, size_t pngLen) {
   }
   Serial.printf("png %u bytes ack=%d status=%u in %ums\n",
                 (unsigned)pngLen, gotAck, ackStatus, (unsigned)(millis() - started));
-  startScan();
   return ok;
 }
 
@@ -631,13 +765,34 @@ static bool showFrame() {
   return sendPngBytes(png, n);
 }
 
-static void playFrames(int begin, int count) {
+// True when a remote press is queued, the board button is down, or a serial
+// key is waiting. Used to cut the change-sides animation short.
+static bool pressPending();
+
+// Returns false if it stopped early because of a press. It only stops between
+// whole frames, so the panel is never left half-drawn.
+// skipEvery > 0 drops every skipEvery-th frame (never the last one). Each frame
+// is a full picture and costs one panel round trip, so this speeds the scroll up.
+static bool playFrames(int begin, int count, bool abortable = false, int skipEvery = 0) {
   for (int i = 0; i < count; i++) {
-    if (!linked()) return;
+    if (!linked()) return true;
+    if (skipEvery > 0 && i != count - 1 && (i % skipEvery) == skipEvery - 1) continue;
+    if (abortable && pressPending()) return false;
     const AnimFrame &frame = kFrames[begin + i];
     sendPngBytes(frame.png, frame.len);
-    if (frame.holdMs) delay(frame.holdMs);
+    if (frame.holdMs) {
+      if (!abortable) {
+        delay(frame.holdMs);
+      } else {
+        uint32_t until = millis() + frame.holdMs;
+        while ((int32_t)(millis() - until) < 0) {
+          if (pressPending()) return false;
+          delay(5);
+        }
+      }
+    }
   }
+  return true;
 }
 
 static void captureState(GameState *s) {
@@ -715,12 +870,6 @@ static bool matchIsBlank() {
   return true;
 }
 
-static void flashTeam(int team) {
-  if (!linked()) return;
-  fillAll((team == 0) ? team1Color : team2Color);
-  showFrame();
-}
-
 static void handleGameWon(int team) {
   if (deathMatchMode) return;
   points[0] = points[1] = 0;
@@ -764,18 +913,34 @@ static void handleGameWon(int team) {
   screenDirty = true;
 }
 
-static void finishSideSwap() {
+// animate=false skips the change-sides animation (a press arrived while the
+// set scores were up). The press itself is applied by the caller.
+static void finishSideSwap(bool animate = true) {
   if (!needSideSwap) return;
   needSideSwap = false;
+  if (!animate) {
+    Serial.println("change sides skipped by press");
+    view = VIEW_MAIN;
+    screenDirty = true;
+    return;
+  }
   swapping = true;
-  playFrames(12, 11);
+  // Change-sides scroll: all 85 frames have 0 ms hold, the pace is the panel round
+  // trip (~100-160 ms per frame). Dropping every 4th frame (64 of 85) makes it 33% faster.
+  bool done = playFrames(kSidesIndex, kSidesCount, true, SIDES_SKIP_EVERY);
+  swapEndMs = millis();
   swapping = false;
   view = VIEW_MAIN;
+  if (!done) {
+    // Redraw the real score screen over whatever frame was last shown.
+    Serial.println("change sides aborted by press");
+    screenDirty = true;
+  }
 }
 
 static void scorePoint(int team) {
   if (matchOver || team < 0 || team > 1) return;
-  finishSideSwap();
+  finishSideSwap(false);
   if (!serveChosen && matchIsBlank()) {
     pushHistory();
     serveTeam = team;
@@ -810,7 +975,6 @@ static void scorePoint(int team) {
       deuceCount++;
     }
   }
-  flashTeam(team);
   if (wonGame) handleGameWon(team);
   else {
     view = VIEW_MAIN;
@@ -885,22 +1049,27 @@ static void printRemotes() {
     if (!store.remotes[i].used) continue;
     count++;
     char mac[18];
-    char uuid[48];
     macText(store.remotes[i].mac, mac, sizeof(mac));
-    uuidText(store.remotes[i].uuid, uuid, sizeof(uuid));
-    Serial.printf("remote team %d mac=%s major=%u minor=%u uuid=%s\n",
-                  i + 1, mac, store.remotes[i].major, store.remotes[i].minor, uuid);
+    Serial.printf("Button %d (team %d) mac=%s\n", i + 1, i + 1, mac);
   }
-  if (count == 0) Serial.println("no remotes paired. Press each iBeacon once.");
-  else Serial.printf("paired %d/2\n", count);
+  if (count < 2) Serial.println("Holy-IOT buttons not registered: panel will ask for Button 1 then Button 2.");
 }
 
 static void clearRemotes() {
   memset(&store, 0, sizeof(store));
   store.magic = STORE_MAGIC;
   saveRemotes();
-  screenDirty = true;
-  Serial.println("paired remotes cleared");
+  Serial.println("button MACs cleared from NVS, restarting into registration");
+  Serial.flush();
+  delay(300);
+  ESP.restart();
+}
+
+static bool uuidBlank(const uint8_t *uuid) {
+  for (int i = 0; i < 16; i++) {
+    if (uuid[i]) return false;
+  }
+  return true;
 }
 
 static int matchRemote(const Action *a) {
@@ -910,6 +1079,7 @@ static int matchRemote(const Action *a) {
     StoredRemote *r = &store.remotes[i];
     if (!r->used) continue;
     if (sameMac(r->mac, a->mac)) return i;
+    if (uuidBlank(r->uuid) || uuidBlank(a->uuid)) continue;
     if (memcmp(r->uuid, a->uuid, 16) == 0 && r->major == a->major && r->minor == a->minor) return i;
     if (memcmp(r->uuid, a->uuid, 16) == 0 && r->major == a->major) {
       loose = i;
@@ -928,17 +1098,56 @@ static void rememberRemote(int slot, const Action *a) {
   r->minor = a->minor;
   r->team = slot;
   r->used = 1;
+  memset(r->name, 0, sizeof(r->name));
+  strncpy(r->name, a->name, sizeof(r->name) - 1);
   saveRemotes();
   char mac[18];
   char uuid[48];
   macText(a->mac, mac, sizeof(mac));
   uuidText(a->uuid, uuid, sizeof(uuid));
-  Serial.printf("PAIRED team %d mac=%s major=%u minor=%u tx=%d uuid=%s\n",
-                slot + 1, mac, a->major, a->minor, a->tx, uuid);
+  Serial.printf("PAIRED team %d mac=%s name=%s major=%u minor=%u uuid=%s\n",
+                slot + 1, mac, r->name[0] ? r->name : "-", a->major, a->minor, uuid);
   screenDirty = true;
 }
 
+// One physical press is a short burst. Extra packets of the same button
+// inside BURST_GAP_MS must not pair twice or add another point.
+static bool sameBurst(const Action *a, uint32_t now) {
+  struct Burst {
+    uint8_t mac[6];
+    uint8_t uuid[16];
+    uint16_t major;
+    uint32_t ms;
+    uint8_t used;
+  };
+  static Burst burst[4];
+  for (int i = 0; i < 4; i++) {
+    if (!burst[i].used) continue;
+    bool same = sameMac(burst[i].mac, a->mac);
+    if (!same && !uuidBlank(a->uuid) && !uuidBlank(burst[i].uuid)) {
+      same = memcmp(burst[i].uuid, a->uuid, 16) == 0 && burst[i].major == a->major;
+    }
+    if (!same) continue;
+    if (now - burst[i].ms < BURST_GAP_MS) return true;
+    burst[i].ms = now;
+    memcpy(burst[i].mac, a->mac, 6);
+    return false;
+  }
+  int slot = 0;
+  for (int i = 0; i < 4; i++) {
+    if (!burst[i].used || burst[i].ms < burst[slot].ms) slot = i;
+  }
+  memset(&burst[slot], 0, sizeof(burst[slot]));
+  memcpy(burst[slot].mac, a->mac, 6);
+  memcpy(burst[slot].uuid, a->uuid, 16);
+  burst[slot].major = a->major;
+  burst[slot].ms = now;
+  burst[slot].used = 1;
+  return false;
+}
+
 static void handleBeacon(const Action *a) {
+  if (sameBurst(a, millis())) return;
   int slot = matchRemote(a);
   if (slot < 0) {
     if (!store.remotes[0].used) slot = 0;
@@ -946,8 +1155,8 @@ static void handleBeacon(const Action *a) {
     else {
       char mac[18];
       macText(a->mac, mac, sizeof(mac));
-      Serial.printf("iBeacon ignored (already paired) mac=%s major=%u minor=%u\n",
-                    mac, a->major, a->minor);
+      Serial.printf("button ignored (two already paired) mac=%s name=%s\n",
+                    mac, a->name[0] ? a->name : "-");
       return;
     }
     rememberRemote(slot, a);
@@ -960,6 +1169,30 @@ static void handleBeacon(const Action *a) {
   }
   Serial.printf("PRESS team %d\n", slot + 1);
   scorePoint(slot);
+}
+
+// Ends the boot demo for good and leaves a clean 0-0 match. Deathmatch goes
+// back to off, which is how the board was before the demo started.
+static void endDemo() {
+  demoOn = false;
+  deathMatchMode = false;
+  resetAll();
+  dmSeconds = 0;
+  screenDirty = true;
+  Serial.println("demo ended, match reset to 0-0");
+}
+
+
+static bool pressPending() {
+  for (uint8_t i = bqTail; i != bqHead; i = (uint8_t)((i + 1) % 32)) {
+    if (bq[i].press) return true;
+  }
+  for (int t = 0; t < 2; t++) {
+    if (gest[t].pendingSingle) return true;
+  }
+  if (digitalRead(BOOT_PIN) == LOW) return true;
+  if (Serial.available()) return true;
+  return false;
 }
 
 static bool pushAction(const Action &a) {
@@ -997,147 +1230,400 @@ static bool parseMac(const char *s, uint8_t out[6]) {
   return true;
 }
 
-static bool isPanel(const uint8_t mac[6]) {
-  static const uint8_t panel[6] = {0xc5, 0xf5, 0xfa, 0xe7, 0xab, 0xa9};
-  return sameMac(mac, panel);
-}
+// ---------------- Holy-IOT BLE GATT buttons ----------------
+static const char *NUS_SVC = "6e400001-b5a3-f393-e0a9-e50e24dcca9e";
+static const char *NUS_TX = "6e400003-b5a3-f393-e0a9-e50e24dcca9e";
 
-static bool fillIBeacon(const uint8_t *m, size_t len, size_t i, Action *a) {
-  if (len < i + 21) return false;
-  memcpy(a->uuid, m + i, 16);
-  a->major = (uint16_t)((m[i + 16] << 8) | m[i + 17]);
-  a->minor = (uint16_t)((m[i + 18] << 8) | m[i + 19]);
-  a->tx = (int8_t)m[i + 20];
-  return true;
-}
+struct BtnConn {
+  NimBLEClient *client;
+  uint8_t mac[6];
+  volatile bool connected;
+  bool used;
+  volatile bool dropped;  // set by onDisconnect (NimBLE task), handled in loop
+};
+static BtnConn conns[2];
+static volatile bool wantBtn = false;
+static NimBLEAddress pendBtn;
+static portMUX_TYPE btnMux = portMUX_INITIALIZER_UNLOCKED;
+static uint32_t btnRetryMs = 0;
 
-// Classic iBeacon is company 0x004C, type 0x02, length 0x15, then uuid/major/minor.
-// Also accept that layout anywhere in the manufacturer bytes. Some buttons
-// do not use the Apple company id.
-static bool parseIBeacon(const uint8_t *m, size_t len, Action *a) {
-  if (len >= 25 && m[0] == 0x4c && m[1] == 0x00 && m[2] == 0x02 && m[3] == 0x15) {
-    return fillIBeacon(m, len, 4, a);
+static int teamOf(const uint8_t mac[6]) {
+  for (int i = 0; i < 2; i++) {
+    if (store.remotes[i].used && sameMac(store.remotes[i].mac, mac)) return i;
   }
-  for (size_t i = 0; i + 23 <= len; i++) {
-    if (m[i] == 0x02 && m[i + 1] == 0x15 && fillIBeacon(m, len, i + 2, a)) return true;
+  return -1;
+}
+
+static bool macConnected(const uint8_t mac[6]) {
+  for (int i = 0; i < 2; i++) {
+    if (conns[i].used && conns[i].connected && sameMac(conns[i].mac, mac)) return true;
   }
   return false;
 }
 
-static Seen *touchSeen(const uint8_t mac[6], uint32_t now, uint32_t *gapOut, bool *firstOut) {
-  Seen *freeSlot = nullptr;
-  Seen *oldest = &seen[0];
-  for (int i = 0; i < 32; i++) {
-    if (!seen[i].used) {
-      if (!freeSlot) freeSlot = &seen[i];
-      continue;
-    }
-    if (sameMac(seen[i].mac, mac)) {
-      *gapOut = now - seen[i].lastMs;
-      *firstOut = false;
-      seen[i].lastMs = now;
-      return &seen[i];
-    }
-    if (seen[i].lastMs < oldest->lastMs) oldest = &seen[i];
-  }
-  Seen *slot = freeSlot ? freeSlot : oldest;
-  memset(slot, 0, sizeof(*slot));
-  memcpy(slot->mac, mac, 6);
-  slot->used = 1;
-  slot->lastMs = now;
-  *gapOut = 0;
-  *firstOut = true;
-  return slot;
+static bool btnLinked(int team) {
+  return store.remotes[team].used && macConnected(store.remotes[team].mac);
 }
 
-static void handleAdvert(BLEAdvertisedDevice &dev) {
-  uint8_t mac[6];
-  if (!parseMac(dev.getAddress().toString().c_str(), mac)) return;
-  if (isPanel(mac)) return;
+// NimBLE host task: only queue.
+static void onBtnNotify(int s, uint8_t *d, size_t len) {
+  if (len != 5 || d[0] != 0xf3 || d[1] != 0x15 || d[2] != 0xf3 || d[3] != 0x01 || d[4] > 1) return;
+  uint8_t next = (uint8_t)((bqHead + 1) % 32);
+  if (next == bqTail) return;
+  memcpy(bq[bqHead].mac, conns[s].mac, 6);
+  bq[bqHead].press = d[4];
+  bq[bqHead].t = millis();
+  __sync_synchronize();
+  bqHead = next;
+}
 
-  // Walk the raw advert on the stack. Parsing it into Strings here was
-  // filling the heap and aborting the BLE host task.
-  uint8_t raw[31];
-  size_t mlen = 0;
-  char name[20];
-  name[0] = '\0';
-  const uint8_t *payload = dev.getPayload();
-  size_t plen = dev.getPayloadLength();
-  size_t i = 0;
-  while (payload && i + 1 < plen) {
-    uint8_t field = payload[i];
-    if (field == 0 || i + 1 + field > plen) break;
-    uint8_t type = payload[i + 1];
-    const uint8_t *data = payload + i + 2;
-    uint8_t dlen = field - 1;
-    if (type == 0xFF && dlen <= sizeof(raw)) {
-      memcpy(raw, data, dlen);
-      mlen = dlen;
-    } else if ((type == 0x08 || type == 0x09) && dlen < sizeof(name)) {
-      memcpy(name, data, dlen);
-      name[dlen] = '\0';
+static bool popBtn(BtnEv *e) {
+  if (bqTail == bqHead) return false;
+  *e = bq[bqTail];
+  __sync_synchronize();
+  bqTail = (uint8_t)((bqTail + 1) % 32);
+  return true;
+}
+
+static void flushButtonEvents() {
+  bqTail = bqHead;
+  memset(gest, 0, sizeof(gest));
+}
+
+class PanelHooks : public NimBLEClientCallbacks {
+  void onDisconnect(NimBLEClient *, int reason) override { Serial.printf("panel disconnected reason=%d\n", reason); }
+};
+
+class BtnHooks : public NimBLEClientCallbacks {
+  void onDisconnect(NimBLEClient *c, int reason) override {
+    for (int i = 0; i < 2; i++) {
+      if (conns[i].client == c && conns[i].connected) {
+        conns[i].connected = false;
+        conns[i].dropped = true;
+        char mac[18];
+        macText(conns[i].mac, mac, sizeof(mac));
+        Serial.printf("button %s disconnected reason=%d, will reconnect when it advertises\n", mac, reason);
+      }
     }
-    i += 1 + field;
   }
+};
 
-  uint32_t now = millis();
-  uint32_t gap = 0;
-  bool first = false;
-  Seen *slot = touchSeen(mac, now, &gap, &first);
-
-  Action beacon;
-  memset(&beacon, 0, sizeof(beacon));
-  if (mlen && parseIBeacon(raw, mlen, &beacon)) {
-    bool minorChanged = slot->haveMinor && slot->minor != beacon.minor;
-    slot->haveMinor = 1;
-    slot->minor = beacon.minor;
-    if (!(first || gap >= PRESS_GAP_MS || minorChanged)) return;
-    memcpy(beacon.mac, mac, 6);
-    beacon.rssi = (int8_t)dev.getRSSI();
-    char macs[18];
-    char uuid[48];
-    macText(mac, macs, sizeof(macs));
-    uuidText(beacon.uuid, uuid, sizeof(uuid));
-    Serial.printf("IBEACON mac=%s rssi=%d major=%u minor=%u tx=%d uuid=%s\n",
-                  macs, dev.getRSSI(), beacon.major, beacon.minor, beacon.tx, uuid);
-    if (!pushAction(beacon)) Serial.println("iBeacon queue full");
-    return;
+class BtnScanHooks : public NimBLEScanCallbacks {
+  void onResult(const NimBLEAdvertisedDevice *d) override {
+    bool holy = d->haveName() && d->getName() == "Holy-IOT";
+    uint8_t n = d->getServiceDataCount();
+    int batt = -1;
+    for (uint8_t i = 0; i < n; i++) {
+      if (d->getServiceDataUUID(i) == NimBLEUUID((uint16_t)0x5242)) {
+        holy = true;
+        std::string sd = d->getServiceData(i);
+        if (sd.size() > 1) batt = (uint8_t)sd[1];
+      }
+    }
+    if (!holy) return;
+    uint8_t mac[6];
+    if (!parseMac(d->getAddress().toString().c_str(), mac)) return;
+    cacheRssi(mac, d->getRSSI());
+    refreshTeamRssi();
+    if (batt >= 0) {
+      cacheBatt(mac, batt);
+      refreshTeamBatt();
+    }
+    if (macConnected(mac)) return;
+    if (regPhase == 0 && teamOf(mac) < 0) return;  // after pairing, only our two buttons
+    if (wantBtn) return;
+    portENTER_CRITICAL(&btnMux);
+    pendBtn = d->getAddress();
+    wantBtn = true;
+    portEXIT_CRITICAL(&btnMux);
   }
+};
 
-  // Steady phones advertise every second or two. Only log a return after a
-  // real gap, and only when it is close enough to be a button in the hand.
-  if (!first && (gap < BURST_GAP_MS || dev.getRSSI() < -70)) return;
+static PanelHooks panelHooks;
+static BtnHooks btnHooks;
+static BtnScanHooks btnScanHooks;
+
+// Scan only looks for Holy-IOT buttons (the panel connects by address).
+// The window stays under 100% so the panel link keeps its airtime.
+static void startScan() {
+  NimBLEScan *scan = NimBLEDevice::getScan();
+  scan->setScanCallbacks(&btnScanHooks, true);
+  scan->setActiveScan(true);
+  scan->setInterval(100);
+  scan->setWindow(60);
+  if (!scan->isScanning()) {
+    if (!scan->start(0, false, true)) Serial.println("scan start failed");
+  }
+}
+
+static void connectButton(const NimBLEAddress &a) {
+  uint8_t mac[6];
+  if (!parseMac(a.toString().c_str(), mac)) return;
+  if (macConnected(mac)) return;
+  int s = -1;
+  for (int i = 0; i < 2 && s < 0; i++) {
+    if (conns[i].used && sameMac(conns[i].mac, mac)) s = i;
+  }
+  for (int i = 0; i < 2 && s < 0; i++) {
+    if (!conns[i].connected) s = i;
+  }
+  if (s < 0) return;
+  BtnConn &c = conns[s];
+  if (c.client == nullptr) {
+    c.client = NimBLEDevice::createClient();
+    c.client->setClientCallbacks(&btnHooks, false);
+    c.client->setConnectTimeout(5000);
+  }
+  memcpy(c.mac, mac, 6);
+  c.used = true;
+  c.dropped = false;
+  // 30-50 ms interval (presses stay instant), latency 0, 6.0 s supervision timeout
+  // so brief hand/body dips do not drop the link with reason 520.
+  c.client->setConnectionParams(24, 40, 0, 600);
   char macs[18];
   macText(mac, macs, sizeof(macs));
-  Serial.printf("%s mac=%s rssi=%d name=%s mfg=",
-                first ? "NEW" : "BURST", macs, dev.getRSSI(), name[0] ? name : "-");
-  size_t show = mlen > 12 ? 12 : mlen;
-  for (size_t n = 0; n < show; n++) Serial.printf("%02x", raw[n]);
-  if (!mlen) Serial.print("-");
-  Serial.println();
+  int team = teamOf(mac);
+  Serial.printf("button %s (%s) connecting...\n", macs, team >= 0 ? (team == 0 ? "Button 1" : "Button 2") : "new");
+  if (!c.client->connect(a, true, false, false)) {
+    Serial.printf("button %s connect failed\n", macs);
+    return;
+  }
+  NimBLERemoteService *svc = c.client->getService(NUS_SVC);
+  NimBLERemoteCharacteristic *ch = svc ? svc->getCharacteristic(NUS_TX) : nullptr;
+  int idx = s;
+  if (ch == nullptr || !ch->subscribe(true, [idx](NimBLERemoteCharacteristic *, uint8_t *d, size_t len, bool) { onBtnNotify(idx, d, len); }, true)) {
+    Serial.printf("button %s: NUS notify not available, disconnecting\n", macs);
+    c.client->disconnect();
+    return;
+  }
+  c.connected = true;
+  // No post-connect updateConnParams: the params requested before connect are
+  // enough, and a second request right after subscribing can upset some buttons.
+  int cr = c.client->getRssi();
+  if (cr < 0) cacheRssi(mac, cr);
+  refreshTeamRssi();
+  Serial.printf("button %s connected + subscribed, rssi %d dBm (advert %d)\n", macs, cr, cachedRssi(mac));
 }
 
-class ScanHooks : public BLEAdvertisedDeviceCallbacks {
-  void onResult(BLEAdvertisedDevice advertisedDevice) override { handleAdvert(advertisedDevice); }
-};
+// Runs in loop(). Connects one pending button at a time, never while the
+// change-sides scroll plays. The panel link is untouched.
+static void serviceButtonConnects() {
+  if (!wantBtn || swapping) return;
+  if (!linked()) {
+    wantBtn = false;
+    return;
+  }
+  NimBLEAddress a;
+  portENTER_CRITICAL(&btnMux);
+  a = pendBtn;
+  portEXIT_CRITICAL(&btnMux);
+  if (millis() - btnRetryMs < 300) return;
+  pauseScan();
+  connectButton(a);
+  btnRetryMs = millis();
+  wantBtn = false;
+  startScan();
+}
 
-class PanelHooks : public BLEClientCallbacks {
-  void onDisconnect(BLEClient *) override { Serial.println("panel disconnected"); }
-};
+static void logBatteryBars() {
+  char line[200];
+  int n = 0;
+  for (int t = 0; t < 2 && n < 150; t++) {
+    const char *st = !store.remotes[t].used ? "not registered" : (!btnLinked(t) ? "OUT OF REACH -> red" : (btnBatt[t] < 0 ? "connected, battery unknown -> dim green" : "connected -> green"));
+    n += snprintf(line + n, sizeof(line) - n, "%sx=%d Button %d: %d%% %s", t ? " | " : "", t ? 47 : 0, t + 1, btnBatt[t], st);
+  }
+  Serial.printf("battery bars: %s\n", line);
+}
 
-static ScanHooks scanHooks;
-static PanelHooks panelHooks;
+static void logSignalBars() {
+  Serial.printf("signal bars: x=1 Button 1: %d dBm -> %d/10 | x=46 Button 2: %d dBm -> %d/10\n",
+                btnRssi[0], rssiLevel(btnRssi[0]), btnRssi[1], rssiLevel(btnRssi[1]));
+}
 
-static void startScan() {
-  BLEScan *scan = BLEDevice::getScan();
-  // Passive scan. iBeacon data is in the advert itself. Active scan was
-  // keeping unfinished devices on the heap until the controller aborted.
-  scan->setAdvertisedDeviceCallbacks(&scanHooks, true, false);
-  scan->setActiveScan(false);
-  scan->setInterval(120);
-  scan->setWindow(40);
-  if (!scan->isScanning()) {
-    if (!scan->start(0, nullptr, true)) Serial.println("scan start failed");
+static void printButtonStatus() {
+  printRemotes();
+  logBatteryBars();
+  logSignalBars();
+  for (int i = 0; i < 2; i++) {
+    char mac[18];
+    macText(conns[i].mac, mac, sizeof(mac));
+    Serial.printf("link %d: %s %s\n", i, conns[i].used ? mac : "-", conns[i].connected ? "connected" : "down");
+  }
+  Serial.printf("battery Button 1 %d%% | Button 2 %d%% (from 0x5242 adverts, -1 = not seen)\n", btnBatt[0], btnBatt[1]);
+  Serial.printf("panel %s, registration phase %u\n", linked() ? "connected" : "down", regPhase);
+}
+
+// 5x7 letters for the "BUTTON n" prompt.
+static const uint8_t regB[7] = {0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110};
+static const uint8_t regU[7] = {0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110};
+static const uint8_t regT[7] = {0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100};
+static const uint8_t regO[7] = {0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110};
+static const uint8_t regN[7] = {0b10001, 0b11001, 0b10101, 0b10101, 0b10011, 0b10001, 0b10001};
+
+static void showRegPrompt(int n) {
+  if (!linked()) return;
+  Rgb c = (n == 1) ? team1Color : team2Color;
+  fillRect(0, 0, PANEL_W, PANEL_H, blackColor);
+  const uint8_t *word[6] = {regB, regU, regT, regT, regO, regN};
+  for (int i = 0; i < 6; i++) drawGlyph(6 + i * 6, 1, word[i], 7, 5, 1, whiteColor);
+  drawGameDigit(19, 9, n, c, 2);
+  fillRect(0, 0, 2, PANEL_H, c);
+  fillRect(PANEL_W - 2, 0, 2, PANEL_H, c);
+  showFrame();
+  Serial.printf("REGISTER: press the Holy-IOT button for Button %d (team %d)\n", n, n);
+}
+
+static void saveButton(int slot, const uint8_t mac[6]) {
+  StoredRemote *r = &store.remotes[slot];
+  memset(r, 0, sizeof(*r));
+  memcpy(r->mac, mac, 6);
+  r->team = slot;
+  r->used = 1;
+  strncpy(r->name, "Holy-IOT", sizeof(r->name) - 1);
+  saveRemotes();
+  refreshTeamBatt();
+  refreshTeamRssi();
+  char macs[18];
+  macText(mac, macs, sizeof(macs));
+  Serial.printf("REGISTERED Button %d (team %d) mac=%s\n", slot + 1, slot + 1, macs);
+}
+
+static void handleRegistration() {
+  BtnEv e;
+  while (regPhase && popBtn(&e)) {
+    if (!e.press) continue;
+    if (regPhase == 1) {
+      saveButton(0, e.mac);
+      regPhase = 2;
+      showRegPrompt(2);
+    } else if (regPhase == 2) {
+      if (sameMac(e.mac, store.remotes[0].mac)) {
+        Serial.println("that is Button 1, press the other button");
+        continue;
+      }
+      saveButton(1, e.mac);
+      regPhase = 0;
+      // Drop any third button that connected during pairing.
+      for (int i = 0; i < 2; i++) {
+        if (conns[i].connected && teamOf(conns[i].mac) < 0) conns[i].client->disconnect();
+      }
+      Serial.println("both buttons registered");
+    }
+  }
+}
+
+// Turns queued press/release events into single / double / hold.
+// Reads the live connection RSSI for a team. Called from loop(), never from
+// the NimBLE notify callback.
+static void updatePressRssi(int t) {
+  for (int i = 0; i < 2; i++) {
+    if (!conns[i].used || !conns[i].connected || !conns[i].client) continue;
+    if (memcmp(conns[i].mac, store.remotes[t].mac, 6) != 0) continue;
+    int r = conns[i].client->getRssi();
+    if (r < 0) {
+      btnRssi[t] = (int8_t)r;
+      cacheRssi(conns[i].mac, r);
+    }
+    Serial.printf("Button %d RSSI %d dBm -> %d/10 LEDs\n", t + 1, btnRssi[t], rssiLevel(btnRssi[t]));
+    screenDirty = true;
+    return;
+  }
+}
+
+static void drainButtons() {
+  if (swapping) return;
+  BtnEv e;
+  while (popBtn(&e)) {
+    int t = teamOf(e.mac);
+    if (t < 0) continue;
+    if (e.press) updatePressRssi(t);
+    Gesture &g = gest[t];
+    if (e.press) {
+      if ((int32_t)(e.t - swapEndMs) <= 0) {
+        // This press cut the change-sides scroll short. It does not score.
+        g = Gesture{true, false, true, false, e.t, 0};
+        Serial.printf("Button %d press skipped change sides\n", t + 1);
+        continue;
+      }
+      if (demoOn) {
+        g = Gesture{true, false, true, false, e.t, 0};
+        endDemo();
+        continue;
+      }
+      if (g.pendingSingle && e.t - g.releaseAt <= BTN_DOUBLE_MS) {
+        g = Gesture{true, false, true, false, e.t, 0};
+        Serial.printf("Button %d DOUBLE -> undo\n", t + 1);
+        undoPoint();
+        continue;
+      }
+      g = Gesture{true, false, false, false, e.t, 0};
+    } else {
+      if (!g.down) continue;
+      g.down = false;
+      if (g.consumed || g.holdFired) continue;
+      g.pendingSingle = true;
+      g.releaseAt = e.t;
+    }
+  }
+}
+
+// A link drop while a button was held down must never become a hold
+// (deathmatch) or a score. Runs in loop(), even during the change-sides scroll.
+static void handleButtonDrops() {
+  for (int i = 0; i < 2; i++) {
+    if (!conns[i].dropped) continue;
+    conns[i].dropped = false;
+    for (int t = 0; t < 2; t++) {
+      if (!store.remotes[t].used || memcmp(store.remotes[t].mac, conns[i].mac, 6) != 0) continue;
+      Gesture &g = gest[t];
+      bool wasDown = g.down;
+      g.down = false;
+      g.holdFired = false;
+      g.consumed = true;
+      // A single already released before the drop still counts; anything still
+      // held is cancelled.
+      if (wasDown) g.pendingSingle = false;
+      if (wasDown) Serial.printf("Button %d dropped while pressed: press cancelled\n", t + 1);
+    }
+  }
+}
+
+static void buttonTick() {
+  handleButtonDrops();
+  if (swapping) return;
+  uint32_t now = millis();
+  static bool wasLinked[2] = {false, false};
+  for (int t = 0; t < 2; t++) {
+    bool l = btnLinked(t);
+    if (l != wasLinked[t]) {
+      wasLinked[t] = l;
+      screenDirty = true;
+      Serial.printf("Button %d %s\n", t + 1, l ? "connected" : "disconnected / out of reach");
+      logBatteryBars();
+    }
+  }
+  if (battDirty) {
+    battDirty = false;
+    logBatteryBars();
+    screenDirty = true;
+  }
+  for (int t = 0; t < 2; t++) {
+    Gesture &g = gest[t];
+    if (g.down && !btnLinked(t)) {
+      g.down = false;
+      g.consumed = true;
+      g.holdFired = false;
+    }
+    if (btnLinked(t) && g.down && !g.holdFired && !g.consumed && now - g.pressAt >= BTN_HOLD_MS) {
+      g.holdFired = true;
+      Serial.printf("Button %d HOLD -> deathmatch toggle\n", t + 1);
+      toggleDeathmatch();
+    }
+    if (g.pendingSingle && now - g.releaseAt > BTN_DOUBLE_MS) {
+      g.pendingSingle = false;
+      Serial.printf("Button %d SINGLE -> score team %d\n", t + 1, t + 1);
+      scorePoint(t);
+    }
   }
 }
 
@@ -1145,29 +1631,27 @@ static bool connectPanel() {
   if (linked()) return true;
   writeChar = nullptr;
   if (client == nullptr) {
-    client = BLEDevice::createClient();
-    client->setClientCallbacks(&panelHooks);
+    client = NimBLEDevice::createClient();
+    client->setClientCallbacks(&panelHooks, false);
+    client->setConnectTimeout(8000);
   }
-  BLEAddress address(PANEL_ADDRESS);
+  NimBLEAddress address(std::string(PANEL_ADDRESS), BLE_ADDR_PUBLIC);
   Serial.printf("connecting to %s\n", PANEL_ADDRESS);
-  if (!client->connect(address, 0, 8000)) {
+  if (!client->connect(address, true, false, true)) {
     Serial.println("connect failed. Disconnect the phone and keep the panel powered.");
     return false;
-  }
-  if (!client->setMTU(517)) {
-    Serial.printf("MTU request failed, current %u\n", client->getMTU());
   }
   uint16_t mtu = client->getMTU();
   attPayload = (mtu > 23) ? (uint16_t)(mtu - 3) : 20;
   Serial.printf("MTU %u payload %u\n", mtu, attPayload);
 
-  BLERemoteService *service = client->getService(SERVICE_UUID);
+  NimBLERemoteService *service = client->getService(SERVICE_UUID);
   if (service == nullptr) {
     Serial.println("panel service missing");
     client->disconnect();
     return false;
   }
-  BLERemoteCharacteristic *notifyChar = service->getCharacteristic(NOTIFY_UUID);
+  NimBLERemoteCharacteristic *notifyChar = service->getCharacteristic(NOTIFY_UUID);
   writeChar = service->getCharacteristic(WRITE_UUID);
   if (notifyChar == nullptr || writeChar == nullptr) {
     Serial.println("panel characteristics missing");
@@ -1193,14 +1677,258 @@ static void checkCrc() {
   Serial.printf("png crc %s\n", got == 0x339fe98bu ? "ok" : "BAD");
 }
 
+static uint8_t demoPhase = 0;
+static uint8_t demoStep = 0;
+static bool demoHold = false;
+static uint32_t demoNext = 0;
+
+static void startDemo() {
+  deathMatchMode = false;
+  resetAll();
+  demoOn = true;
+  demoPhase = 0;
+  demoStep = 0;
+  demoHold = false;
+  demoNext = millis() + 700;
+  view = VIEW_MAIN;
+  screenDirty = true;
+  Serial.println("demo");
+}
+
+static void showMain() {
+  view = VIEW_MAIN;
+  screenDirty = true;
+}
+
+static void demoTick() {
+  if (!demoOn || !linked() || swapping) return;
+  if (demoPhase == 8) {
+    // Let the final win picture show for a few seconds, then hand over.
+    if ((int32_t)(millis() - demoNext) >= 0) endDemo();
+    return;
+  }
+  if (view == VIEW_SETS || view == VIEW_OVER) {
+    demoHold = true;
+    return;
+  }
+  if (demoHold) {
+    demoHold = false;
+    demoNext = millis() + 1800;
+    return;
+  }
+  if (demoNext == 0) demoNext = millis() + 700;
+  if ((int32_t)(millis() - demoNext) < 0) return;
+
+  // One rally, then the pictures that are hard to reach in a few points:
+  // deuce, advantage, golden point, the clock, a tie-break, and the win.
+  static const uint8_t plays[] = {
+    0, 0, 1, 0, 0, 1, 0, 1, 1, 1, 1
+  };
+  if (demoPhase == 0) {
+    if (demoStep < sizeof(plays)) {
+      Serial.printf("demo rally %u\n", demoStep);
+      scorePoint(plays[demoStep++]);
+      demoNext = millis() + 2000;
+      return;
+    }
+    demoPhase = 1;
+  }
+  if (demoPhase == 1) {
+    games[0][0] = 3;
+    games[1][0] = 2;
+    points[0] = points[1] = 3;
+    deuceCount = 0;
+    advantageTeam = -1;
+    inTiebreak = false;
+    serveChosen = true;
+    showMain();
+    Serial.println("demo 40-40");
+    demoPhase = 2;
+    demoNext = millis() + 2500;
+    return;
+  }
+  if (demoPhase == 2) {
+    advantageTeam = 0;
+    showMain();
+    Serial.println("demo advantage");
+    demoPhase = 3;
+    demoNext = millis() + 2500;
+    return;
+  }
+  if (demoPhase == 3) {
+    advantageTeam = -1;
+    deuceCount = 2;
+    showMain();
+    Serial.println("demo golden point");
+    demoPhase = 4;
+    demoNext = millis() + 2500;
+    return;
+  }
+  if (demoPhase == 4) {
+    Serial.println("demo golden point won");
+    scorePoint(0);
+    demoPhase = 5;
+    demoNext = millis() + 1800;
+    return;
+  }
+  if (demoPhase == 5) {
+    toggleDeathmatch();
+    scorePoint(0);
+    scorePoint(0);
+    scorePoint(1);
+    Serial.println("demo deathmatch");
+    demoPhase = 6;
+    demoNext = millis() + 5000;
+    return;
+  }
+  if (demoPhase == 6) {
+    deathMatchMode = false;
+    resetAll();
+    sets[0] = 1;
+    sets[1] = 1;
+    games[0][0] = 6;
+    games[1][0] = 6;
+    points[0] = 5;
+    points[1] = 6;
+    inTiebreak = true;
+    serveChosen = true;
+    serveTeam = 1;
+    servePlayer[0] = 0;
+    servePlayer[1] = 0;
+    showMain();
+    Serial.println("demo tiebreak 5-6");
+    demoPhase = 7;
+    demoNext = millis() + 3000;
+    return;
+  }
+  if (demoPhase == 7) {
+    Serial.println("demo tiebreak won");
+    scorePoint(1);
+    demoPhase = 8;
+    demoNext = millis() + 5000;
+    Serial.println("demo done");
+  }
+}
+
+static void blitAA(int x, int y, const AAGlyph *g, Rgb color) {
+  const uint8_t *px = g->px;
+  for (uint8_t row = 0; row < g->h; row++) {
+    for (uint8_t col = 0; col < g->w; col++) {
+      uint8_t a = px[row * g->w + col];
+      if (a < 16) continue;
+      setPx(x + col, y + row, Rgb{
+        (uint8_t)((uint16_t)color.r * a / 255),
+        (uint8_t)((uint16_t)color.g * a / 255),
+        (uint8_t)((uint16_t)color.b * a / 255)
+      });
+    }
+  }
+}
+
+static void drawSlotDigit(int x, int y, int digit, Rgb color) {
+  if (digit < 0) digit = 0;
+  if (digit > 9) digit = 9;
+  const AAGlyph *g = &aa_soft_point[digit];
+  blitAA(x + (6 - g->w) / 2, y, g, color);
+}
+
+// Small rounded digits. The two scores sit centred as a pair, and the
+// clock sits centred underneath.
+static void drawDeathmatch() {
+  int p0 = points[0];
+  int p1 = points[1];
+  if (p0 < 0) p0 = 0;
+  if (p0 > 99) p0 = 99;
+  if (p1 < 0) p1 = 0;
+  if (p1 > 99) p1 = 99;
+
+  const int slot = 6;
+  const int gap = 1;
+  const int pair = slot + gap + slot;
+  const int between = 8;
+  int x = (PANEL_W - (pair + between + pair)) / 2;
+  const int yScore = 2;
+  drawSlotDigit(x, yScore, p0 / 10, deathTeam1Color);
+  drawSlotDigit(x + slot + gap, yScore, p0 % 10, deathTeam1Color);
+  x += pair + between;
+  drawSlotDigit(x, yScore, p1 / 10, deathTeam2Color);
+  drawSlotDigit(x + slot + gap, yScore, p1 % 10, deathTeam2Color);
+
+  int m = dmSeconds / 60;
+  int sec = dmSeconds % 60;
+  if (m > 99) m = 99;
+  const int colon = 3;
+  int tx = (PANEL_W - (pair + colon + pair)) / 2;
+  const int yTime = 14;
+  drawSlotDigit(tx, yTime, m / 10, greenColor);
+  drawSlotDigit(tx + slot + gap, yTime, m % 10, greenColor);
+  int cx = tx + pair;
+  setPx(cx, yTime + 2, greenColor);
+  setPx(cx + 1, yTime + 2, greenColor);
+  setPx(cx, yTime + 5, greenColor);
+  setPx(cx + 1, yTime + 5, greenColor);
+  int sx = tx + pair + colon;
+  drawSlotDigit(sx, yTime, sec / 10, greenColor);
+  drawSlotDigit(sx + slot + gap, yTime, sec % 10, greenColor);
+}
+
+static const AAGlyph *softBig(char c) {
+  if (c >= '0' && c <= '9') return &aa_soft_big[c - '0'];
+  if (c == 'A') return &aa_soft_big_A;
+  if (c == 'D') return &aa_soft_big_D;
+  if (c == 'S') return &aa_soft_big_S;
+  if (c == 'P') return &aa_soft_big_P;
+  return nullptr;
+}
+
+static void drawBigPoints(int team, Rgb color) {
+  const char *text = pointStr(team);
+  const AAGlyph *gs[2];
+  int n = 0;
+  for (int i = 0; text[i] != '\0' && n < 2; i++) {
+    const AAGlyph *g = softBig(text[i]);
+    if (g) gs[n++] = g;
+  }
+  int total = 0;
+  for (int i = 0; i < n; i++) total += gs[i]->w;
+  if (n > 1) total += 1;
+  const int innerX = team * 24 + 2;
+  const int innerW = 20;
+  int x = innerX + (innerW - total) / 2;
+  if (x < innerX) x = innerX;
+  for (int i = 0; i < n; i++) {
+    blitAA(x, (13 - gs[i]->h) / 2, gs[i], color);
+    x += gs[i]->w + 1;
+  }
+}
+
+static void drawSetRow(int team) {
+  const int innerX = team * 24 + 2;
+  for (int set = 0; set < 3; set++) {
+    int digit = games[team][set];
+    if (digit < 0) digit = 0;
+    if (digit > 9) digit = 9;
+    const AAGlyph *g = &aa_soft_point[digit];
+    int x = innerX + set * 7 + (6 - g->w) / 2;
+    blitAA(x, 16, g, setScoreColor(team, set));
+  }
+}
+
 static void printHelp() {
-  Serial.println("keys: 1 score team1 | 2 score team2 | u undo | r reset | d deathmatch | c colour | x clear pairs | p pairs");
+  Serial.println("keys: 1 score team1 | 2 score team2 | u undo | r reset | d deathmatch | c colour | g demo | x clear buttons + re-pair | p buttons | s button status");
 }
 
 static void pollSerial() {
   while (Serial.available()) {
     char c = (char)Serial.read();
     if (c == '\n' || c == '\r' || c == ' ') continue;
+    if (c == 'g' || c == 'G') {
+      startDemo();
+      return;
+    }
+    if (c == '1' || c == '2' || c == 'u' || c == 'U' || c == 'r' || c == 'R' || c == 'd' || c == 'D') {
+      demoOn = false;
+    }
     if (c == '1') scorePoint(0);
     else if (c == '2') scorePoint(1);
     else if (c == 'u' || c == 'U') undoPoint();
@@ -1222,6 +1950,7 @@ static void pollSerial() {
       Serial.printf("colour %u\n", colorMode);
     } else if (c == 'x' || c == 'X') clearRemotes();
     else if (c == 'p' || c == 'P') printRemotes();
+    else if (c == 's' || c == 'S') printButtonStatus();
     else if (c == '?') printHelp();
   }
 }
@@ -1255,8 +1984,10 @@ static void handleBootButton() {
 
 static void drainBeacons() {
   if (swapping) return;
+#if USE_IBEACON_BUTTONS
   Action a;
   while (popAction(&a)) handleBeacon(&a);
+#endif
 }
 
 static void pumpScreen() {
@@ -1266,8 +1997,9 @@ static void pumpScreen() {
     Rgb win = (winner == 0) ? team1Color : team2Color;
     for (int offset = 0; offset < 4; offset++) {
       drawBackground();
-      drawSetScores();
       drawMarch(offset, win);
+      drawSideScore(0, scoreColor(0));
+      drawSideScore(1, scoreColor(1));
       if (!showFrame()) return;
       delay(40);
     }
@@ -1275,11 +2007,12 @@ static void pumpScreen() {
     screenDirty = false;
     return;
   }
-  if (view == VIEW_SETS) renderSets(true);
+  if (view == VIEW_SETS) renderSets();
   else if (view == VIEW_OVER) {
     drawBackground();
-    drawSetScores();
     drawBorder((winner == 0) ? team1Color : team2Color);
+    drawSideScore(0, scoreColor(0));
+    drawSideScore(1, scoreColor(1));
   } else {
     renderMain();
   }
@@ -1296,9 +2029,18 @@ void setup() {
   printHelp();
   loadRemotes();
   printRemotes();
-  BLEDevice::init("padel-24x48");
+  NimBLEDevice::init("padel-24x48");
+  Serial.printf("chip: %s rev %d, %d MB flash\n", ESP.getChipModel(), ESP.getChipRevision(),
+                (int)(ESP.getFlashChipSize() / (1024 * 1024)));
+  bool pwrOk = NimBLEDevice::setPower(BLE_TX_DBM);
+  Serial.printf("BLE TX power: set +%d dBm %s, now %d dBm (connections %d dBm)\n", BLE_TX_DBM, pwrOk ? "ok" : "FAILED",
+                NimBLEDevice::getPower(), NimBLEDevice::getPower(NimBLETxPowerType::Connection));
+  NimBLEDevice::setMTU(517);
+  if (!(store.remotes[0].used && store.remotes[1].used)) regPhase = 1;
   startScan();
-  Serial.println("scanning for iBeacon buttons");
+#if USE_IBEACON_BUTTONS
+  Serial.println("scanning for iBeacon buttons. Press one, then the other.");
+#endif
   resetAll();
   screenDirty = true;
 }
@@ -1308,7 +2050,7 @@ static bool booted = false;
 void loop() {
   handleBootButton();
   pollSerial();
-  drainBeacons();
+  if (!demoOn) drainBeacons();
 
   if (!linked()) {
     pauseScan();
@@ -1318,12 +2060,47 @@ void loop() {
       delay(2000);
       return;
     }
-    if (!booted) {
-      playFrames(0, 12);
-      booted = true;
-      view = VIEW_MAIN;
-      screenDirty = true;
+    if (regPhase) showRegPrompt(regPhase);
+  }
+
+  serviceButtonConnects();
+  if (regPhase) {
+    handleRegistration();
+    delay(20);
+    return;
+  }
+  if (!booted) {
+    // Logo / intro, then a clean 0-0. A Holy-IOT press (or BOOT / serial key)
+    // stops the logo right away and goes to the score screen. The skip press is
+    // dropped (flushButtonEvents clears queued presses and gesture state, and a
+    // later release of a held skip press is ignored because nothing is down).
+    bool introDone = playFrames(0, kIntroCount, true);
+    booted = true;
+    if (!introDone) Serial.println("logo skipped by press");
+    flushButtonEvents();
+    view = VIEW_MAIN;
+    screenDirty = true;
+  }
+  drainButtons();
+  buttonTick();
+
+  // Restart only if the controller has dropped the scan. Stopping a live
+  // scan is what made button presses disappear.
+  static uint32_t lastListen = 0;
+  static uint32_t lastRestart = 0;
+  if (!swapping) {
+#if USE_IBEACON_BUTTONS
+    NimBLEScan *scan = NimBLEDevice::getScan();
+    if (!scan->isScanning() && millis() - lastRestart > 1000) {
+      lastRestart = millis();
+      Serial.println("scan stopped, restarting");
+      startScan();
     }
+    if (lastListen == 0 || millis() - lastListen > 10000) {
+      lastListen = millis();
+      Serial.printf("listening scan=%d\n", scan->isScanning() ? 1 : 0);
+    }
+#endif
   }
 
   if (deathMatchMode && view == VIEW_MAIN && !swapping) {
@@ -1342,6 +2119,7 @@ void loop() {
     screenDirty = true;
   }
 
+  if (booted) demoTick();
   pumpScreen();
   delay(20);
 }

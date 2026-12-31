@@ -1,5 +1,5 @@
 // ===============================================
-// Padel Scoreboard v1.2 - ESP32-C3 16x16
+// Padel Scoreboard v1.3 - ESP32-C3 16x16
 // Same firmware as the ESP32-C6 16x16 board.
 // GPIO 6 = WS2812 matrix | GPIO 5 = mode button
 // GPIO 0 = battery ADC (same as the C6 board)
@@ -701,44 +701,60 @@ void drawAbacus(int leftBeads[4], int rightBeads[4]) {
   }
 }
 
+// v1.3: every lit Padel Pixel logo pixel gets its own random bright colour.
+#define PADEL_PIXEL_SPARKLE_MS 125
+
+static CRGB randomBrightColor() {
+  return CHSV(random8(), 255, 255);
+}
+
+// Recolour the logo rows revealed so far (rows 0..revealedRows-1, gap row 5 stays dark).
+void colorPadelPixelLogo(int revealedRows) {
+  for (int y = 0; y < revealedRows && y < 11; y++) {
+    const uint8_t (**letters)[3] = nullptr;
+    int row = 0;
+    if (y < 5) { letters = lettersTopPadel; row = y; }
+    else if (y >= 6) { letters = lettersBottomPixel; row = y - 6; }
+    else continue;
+    for (int let = 0; let < 5; let++) {
+      for (int col = 0; col < 3; col++) {
+        if (letters[let][row][col]) {
+          leds[getLED(let * 3 + col, y)] = randomBrightColor();
+        }
+      }
+    }
+  }
+}
+
+// Wait ms, re-randomising the revealed logo pixels every PADEL_PIXEL_SPARKLE_MS.
+// Keeps the original total wait, so the splash duration is unchanged.
+void sparkleWait(unsigned long ms, int revealedRows) {
+  unsigned long start = millis();
+  while (millis() - start < ms) {
+    unsigned long left = ms - (millis() - start);
+    delay(left < PADEL_PIXEL_SPARKLE_MS ? left : PADEL_PIXEL_SPARKLE_MS);
+    if (millis() - start < ms) {
+      colorPadelPixelLogo(revealedRows);
+      FastLED.show();
+    }
+  }
+}
+
 void padelPixelPanelAndAnimation() {
   fill_solid(leds, NUM_LEDS, CRGB::Black);
   FastLED.show();
 
   for (int y = 0; y < 11; y++) {
-    if (y < 5) {
-      int row = y;
-      for (int let = 0; let < 5; let++) {
-        CRGB letterColor = colors[let % 7];
-        for (int col = 0; col < 3; col++) {
-          if (lettersTopPadel[let][row][col]) {
-            int x = let * 3 + col;
-            leds[getLED(x, y)] = letterColor;
-          }
-        }
-      }
-    }
-    if (y >= 6 && y < 11) {
-      int row = y - 6;
-      for (int let = 0; let < 5; let++) {
-        CRGB letterColor = colors[let % 7];
-        for (int col = 0; col < 3; col++) {
-          if (lettersBottomPixel[let][row][col]) {
-            int x = let * 3 + col;
-            leds[getLED(x, y)] = letterColor;
-          }
-        }
-      }
-    }
+    colorPadelPixelLogo(y + 1);
     FastLED.show();
-    delay(500);
+    sparkleWait(500, y + 1);
   }
 
   int leftBeads[4] = {5,5,0,0};
   int rightBeads[4] = {0,0,5,5};
   drawAbacus(leftBeads, rightBeads);
   FastLED.show();
-  delay(1000);
+  sparkleWait(1000, 11);
 
   int totalMoves = 10;
   while (totalMoves > 0) {
@@ -785,7 +801,7 @@ void padelPixelPanelAndAnimation() {
     FastLED.show();
     delay(300);
   }
-  delay(5000);
+  sparkleWait(5000, 11);
   fill_solid(leds, NUM_LEDS, CRGB::Black);
   FastLED.show();
   delay(1000);
@@ -849,7 +865,7 @@ void handleButton() {
 
 void printNetworkAddress() {
   Serial.println();
-  Serial.println("=== Padel Scoreboard v1.1 ===");
+  Serial.println("=== Padel Scoreboard v1.3 ===");
   uint8_t mac[6];
   WiFi.macAddress(mac);
   Serial.printf("MAC: %02X:%02X:%02X:%02X:%02X:%02X\n",
@@ -876,6 +892,7 @@ void setup() {
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
   randomSeed(esp_random());
+  random16_set_seed(esp_random());  // FastLED RNG, different colours every boot
   printNetworkAddress();
 
   rainbowAnimation();
